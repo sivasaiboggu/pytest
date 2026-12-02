@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable
+from collections.abc import Generator
 from collections.abc import Iterator
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from contextlib import contextmanager
 from contextlib import ExitStack
 from contextlib import nullcontext
+from contextvars import ContextVar
 import dataclasses
 from types import TracebackType
 from typing import Any
@@ -33,6 +35,7 @@ from _pytest.logging import catching_logs
 from _pytest.logging import LogCaptureHandler
 from _pytest.logging import LoggingPlugin
 from _pytest.nodeid import NodeId
+from _pytest.nodes import Item
 from _pytest.reports import TestReport
 from _pytest.runner import CallInfo
 from _pytest.runner import check_interactive_exception
@@ -248,9 +251,16 @@ class _SubTestContextManager:
             when="call",
             _ispytest=True,
         )
-        report = self.ihook.pytest_runtest_makereport(
-            item=self.request.node, call=call_info
-        )
+        # Mark that the report being created here belongs to this subtest, so
+        # the pytest_runtest_makereport wrapper below does not mistake it for
+        # the top-level test report.
+        token = _creating_subtest_report.set(True)
+        try:
+            report = self.ihook.pytest_runtest_makereport(
+                item=self.request.node, call=call_info
+            )
+        finally:
+            _creating_subtest_report.reset(token)
         sub_report = SubtestReport._new(
             report,
             SubtestContext(msg=self.msg, kwargs=self.kwargs),
@@ -357,6 +367,40 @@ def pytest_configure(config: Config) -> None:
     config.stash[failed_subtests_key] = defaultdict(int)
 
 
+# Whether the report currently being created belongs to a subtest.
+# `pytest_runtest_makereport` is also called to create the report of each
+# subtest itself (see `_SubTestContextManager.__exit__` and
+# `unittest.TestCaseFunction.addSubTest`), and the failed subtest count must
+# only be applied to the top-level test report.
+_creating_subtest_report: ContextVar[bool] = ContextVar(
+    "pytest_creating_subtest_report", default=False
+)
+
+
+@hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: Item, call: CallInfo[None]
+) -> Generator[None, TestReport, TestReport]:
+    report = yield
+    if _creating_subtest_report.get():
+        # This report belongs to a subtest, not to the top-level test.
+        return report
+    if call.when == "call":
+        # Apply (and consume) the failed subtest count of this run, so the
+        # report is already failed when it is created, and a later execution
+        # of the same test starts with a fresh count (#15509).
+        failed_subtests_count = item.config.stash[failed_subtests_key].pop(item.id, 0)
+        if report.passed and failed_subtests_count > 0:
+            report.outcome = "failed"
+            suffix = "s" if failed_subtests_count > 1 else ""
+            report.longrepr = f"contains {failed_subtests_count} failed subtest{suffix}"
+    elif call.when == "teardown":
+        # Discard any count left over from subtests run during teardown, so it
+        # cannot leak into a later execution of the same test (#15509).
+        item.config.stash[failed_subtests_key].pop(item.id, None)
+    return report
+
+
 @hookimpl(tryfirst=True)
 def pytest_report_teststatus(
     report: TestReport,
@@ -394,12 +438,7 @@ def pytest_report_teststatus(
         elif report.skipped:
             return outcome, "-", f"SUBSKIPPED{description}"
 
-    else:
-        failed_subtests_count = config.stash[failed_subtests_key][report.id]
-        # Top-level test, fail if it contains failed subtests and it has passed.
-        if report.passed and failed_subtests_count > 0:
-            report.outcome = "failed"
-            suffix = "s" if failed_subtests_count > 1 else ""
-            report.longrepr = f"contains {failed_subtests_count} failed subtest{suffix}"
-
+    # Top-level test reports are already failed at creation time if they
+    # contain failed subtests (see `pytest_runtest_makereport` above), so
+    # there is nothing to do for them here.
     return None

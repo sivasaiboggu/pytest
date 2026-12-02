@@ -1,0 +1,1 @@
+Fixed failed subtests leaking between executions of the same test: the failed-subtest count is now consumed when the parent test report is created, so a later execution with the same node ID no longer fails when all its subtests pass, and the parent report is already failed when hooks such as ``pytest_runtest_logreport`` or the JUnit XML reporter see it.

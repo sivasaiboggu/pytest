@@ -373,6 +373,85 @@ def test_subtests_do_not_overwrite_top_level_failure(pytester: pytest.Pytester) 
     )
 
 
+@pytest.mark.parametrize(
+    "results",
+    [
+        [False, True],
+        [True, False],
+        [False, True, False],
+        [True, False, True],
+    ],
+)
+def test_subtests_no_leak_between_repeated_runs(
+    pytester: pytest.Pytester, results: list[bool]
+) -> None:
+    """A failed subtest must not leak into later executions of the same test (#15509)."""
+    testfile = pytester.makepyfile(
+        f"""
+        results = iter({results!r})
+
+        def test_item(subtests):
+            with subtests.test():
+                assert next(results)
+        """
+    )
+    result = pytester.runpytest(
+        "-v", "--keep-duplicates", *[testfile.name] * len(results)
+    )
+    result.stdout.fnmatch_lines(
+        [
+            f"test_*.py::test_item {'FAILED' if not passed else 'PASSED'}*"
+            for passed in results
+        ]
+        + [
+            f"*{2 * results.count(False)} failed, "
+            f"{results.count(True)} passed, "
+            f"{results.count(True)} subtests passed in *",
+        ]
+    )
+
+
+def test_subtests_parent_report_failed_when_created(pytester: pytest.Pytester) -> None:
+    """The parent report must already be failed when it is created, so a
+    tryfirst pytest_runtest_logreport hook sees the failure (#15509)."""
+    pytester.makeconftest(
+        """
+        import pytest
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtest_logreport(report):
+            if report.when == "call" and type(report).__name__ == "TestReport":
+                print(f"parent outcome: {report.outcome}")
+        """
+    )
+    pytester.makepyfile(
+        """
+        def test_item(subtests):
+            with subtests.test():
+                assert False
+        """
+    )
+    result = pytester.runpytest("-s")
+    result.stdout.fnmatch_lines(["*parent outcome: failed*"])
+
+
+def test_subtests_parent_failure_recorded_in_junitxml(
+    pytester: pytest.Pytester,
+) -> None:
+    """With the terminal reporter disabled, the parent must still be recorded
+    as failed in the JUnit XML (#15509)."""
+    pytester.makepyfile(
+        """
+        def test_item(subtests):
+            with subtests.test():
+                assert False
+        """
+    )
+    pytester.runpytest("-p", "no:terminal", "--junitxml=junit.xml")
+    junitxml = pytester.path.joinpath("junit.xml").read_text(encoding="utf-8")
+    assert "contains 1 failed subtest" in junitxml
+
+
 def test_msg_not_a_string(
     pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
 ) -> None:
